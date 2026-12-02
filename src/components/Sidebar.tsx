@@ -133,7 +133,7 @@ export function Sidebar({
             <span>목표 예산</span>
             <button
               type="button"
-              onClick={() => onSelectTab("budget")}
+              onClick={() => onSelectTab("ledger")}
               className="font-mono-num text-slate-700 hover:text-emerald-700 underline underline-offset-2 transition-colors"
             >
               {formatKrw(monthlyBudget)}

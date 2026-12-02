@@ -10,7 +10,7 @@ import {
 } from "../utils/format";
 import { ExpenseForm } from "./ExpenseForm";
 import { SpendingCharts } from "./SpendingCharts";
-import { SpotThumbnail } from "./SpotThumbnail";
+import { SPOT_IMAGES, SpotThumbnail } from "./SpotThumbnail";
 
 interface LedgerViewProps {
   selectedMonth: string;
@@ -25,7 +25,6 @@ interface LedgerViewProps {
   onOpenBudgetSettings: () => void;
   onClearMonth: () => void;
   onRestoreSample: () => void;
-  onGoToAnalysis: () => void;
 }
 
 export function LedgerView({
@@ -41,7 +40,6 @@ export function LedgerView({
   onOpenBudgetSettings,
   onClearMonth,
   onRestoreSample,
-  onGoToAnalysis,
 }: LedgerViewProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("전체");
@@ -155,7 +153,7 @@ export function LedgerView({
             </div>
           ) : (
             <img
-              src="/src/assets/images/ledger_finance_illustration_1795412760257.jpg"
+              src={SPOT_IMAGES.ledger}
               alt="날짜별 지출 내역과 영수증을 정리하는 가계부 노트"
               decoding="async"
               referrerPolicy="no-referrer"
@@ -659,21 +657,6 @@ export function LedgerView({
                 </div>
               </div>
             ))}
-          </div>
-        )}
-
-        {expenses.length > 0 && (
-          <div className="px-5 py-4 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <span className="text-xs text-slate-600">
-              입력된 {expenses.length}건의 지출 내역을 바탕으로 과소비 구간과 이번 달 절약 가능 금액을 계산할 수 있습니다.
-            </span>
-            <button
-              type="button"
-              onClick={onGoToAnalysis}
-              className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              AI 소비 분석 리포트 보기
-            </button>
           </div>
         )}
       </section>

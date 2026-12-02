@@ -1,12 +1,18 @@
 import { Coffee, Receipt, PiggyBank, ShoppingBag, Utensils } from "lucide-react";
 import { useState } from "react";
 
+import ledgerImg from "../assets/images/ledger_finance_illustration_1795412760257.jpg";
+import coffeeImg from "../assets/images/spot_coffee_snack_1795413229526.jpg";
+import diningImg from "../assets/images/spot_delivery_dining_1795413229580.jpg";
+import savingsImg from "../assets/images/spot_savings_jar_1795413229386.jpg";
+import shoppingImg from "../assets/images/spot_shopping_receipt_1795413229396.jpg";
+
 export const SPOT_IMAGES = {
-  ledger: "/src/assets/images/ledger_finance_illustration_1795412760257.jpg",
-  coffee: "/src/assets/images/spot_coffee_snack_1795413229526.jpg",
-  dining: "/src/assets/images/spot_delivery_dining_1795413229580.jpg",
-  savings: "/src/assets/images/spot_savings_jar_1795413229386.jpg",
-  shopping: "/src/assets/images/spot_shopping_receipt_1795413229396.jpg",
+  ledger: ledgerImg,
+  coffee: coffeeImg,
+  dining: diningImg,
+  savings: savingsImg,
+  shopping: shoppingImg,
 } as const;
 
 export function getImageForCategory(category: string): { src: string; alt: string } {

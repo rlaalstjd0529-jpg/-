@@ -1,7 +1,6 @@
-import { ArrowRight, Check, Plus, Trash2 } from "lucide-react";
+import { ArrowRight, Check, Link2, Plus, Trash2 } from "lucide-react";
 import { FormEvent, useMemo, useState } from "react";
 import {
-  AiAnalysisResponse,
   ExpenseItem,
   FinancialPlan,
   FixedExpenseItem,
@@ -21,10 +20,9 @@ interface CashflowGoalSectionProps {
   expenses: ExpenseItem[];
   totalSpent: number;
   monthlyBudget: number;
-  analysisResult: AiAnalysisResponse | null;
   onChangePlan: (next: FinancialPlan) => void;
   onApplySpendableToBudget: (amount: number) => void;
-  onGoToAnalysis: () => void;
+  onGoToLedger: () => void;
 }
 
 export function CashflowGoalSection({
@@ -32,10 +30,9 @@ export function CashflowGoalSection({
   expenses,
   totalSpent,
   monthlyBudget,
-  analysisResult,
   onChangePlan,
   onApplySpendableToBudget,
-  onGoToAnalysis,
+  onGoToLedger,
 }: CashflowGoalSectionProps) {
   const [newType, setNewType] = useState<FixedExpenseType>("loan");
   const [newTitle, setNewTitle] = useState("");
@@ -53,19 +50,13 @@ export function CashflowGoalSection({
     [plan, totalSpent, monthlyBudget, expenses]
   );
 
-  const aiRecommendedSaving =
-    analysisResult?.analysis?.cashflowAnalysis?.recommendedMonthlySaving;
-  const aiSavingReason =
-    analysisResult?.analysis?.cashflowAnalysis?.savingRecommendationReason;
-
-  const recommendedMonthlySaving =
-    typeof aiRecommendedSaving === "number" && aiRecommendedSaving >= 0
-      ? Math.round(aiRecommendedSaving)
-      : metrics.habitRecommendedMonthlySaving;
-  const recommendationBasis = aiSavingReason || metrics.habitRecommendationBasis;
+  const recommendedMonthlySaving = metrics.habitRecommendedMonthlySaving;
+  const recommendationBasis = metrics.habitRecommendationBasis;
   const savingDiff = recommendedMonthlySaving - metrics.requiredMonthlySaving;
   const recommendedPostSavingAvailable =
     metrics.netDisposableIncome - recommendedMonthlySaving;
+  const isSyncedWithLedger =
+    metrics.availableToSpend > 0 && monthlyBudget === metrics.availableToSpend;
 
   const previewMonthlyOutflow = useMemo(() => {
     if (newType === "general") {
@@ -229,29 +220,32 @@ export function CashflowGoalSection({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={handleApplyToBudget}
-            disabled={metrics.availableToSpend <= 0 || monthlyBudget === metrics.availableToSpend}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-45 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            disabled={metrics.availableToSpend <= 0 || isSyncedWithLedger}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-600 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            {appliedNotice ? (
+            {appliedNotice || isSyncedWithLedger ? (
               <>
-                <Check className="w-3.5 h-3.5 text-emerald-700" />
-                <span className="text-emerald-700">목표 예산에 반영됨</span>
+                <Check className="w-3.5 h-3.5" />
+                <span>가계부와 연동됨 ({formatKrw(metrics.availableToSpend)})</span>
               </>
             ) : (
-              <span>사용 가능 돈을 월 예산으로 적용</span>
+              <>
+                <Link2 className="w-3.5 h-3.5" />
+                <span>월별 저축 후 사용 가능 돈 가계부 연동</span>
+              </>
             )}
           </button>
 
           <button
             type="button"
-            onClick={onGoToAnalysis}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            onClick={onGoToLedger}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <span>수지·목표 AI 분석</span>
+            <span>가계부 보기</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -1061,6 +1055,28 @@ export function CashflowGoalSection({
                 ? formatKrw(metrics.remainingAfterSpent)
                 : `-${formatKrw(Math.abs(metrics.remainingAfterSpent))}`}
             </div>
+            {metrics.availableToSpend > 0 && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={handleApplyToBudget}
+                  disabled={isSyncedWithLedger}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:border-emerald-600 hover:text-emerald-700 disabled:border-emerald-200 disabled:bg-emerald-50 disabled:text-emerald-700 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isSyncedWithLedger ? (
+                    <>
+                      <Check className="w-3 h-3" />
+                      <span>가계부 예산 연동됨</span>
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="w-3 h-3" />
+                      <span>가계부 예산에 연동하기</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="p-4 sm:p-5">
@@ -1152,8 +1168,7 @@ export function CashflowGoalSection({
               추천 저축 후 사용 가능한 돈 {formatKrw(recommendedPostSavingAvailable)}/월
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500 font-mono-num">
-              연간 {formatKrw(recommendedMonthlySaving * 12)} 저축 ·{" "}
-              {aiRecommendedSaving !== undefined ? "AI 소비분석 반영" : "지출 패턴 자동 산출"}
+              연간 {formatKrw(recommendedMonthlySaving * 12)} 저축 · 지출 패턴 자동 산출
             </div>
           </div>
         </div>

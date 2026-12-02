@@ -2,6 +2,7 @@ import "dotenv/config";
 import express from "express";
 import type { Request, Response } from "express";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 
@@ -78,6 +79,48 @@ interface AnalyzeRequestBody {
   expenses: ExpenseInput[];
 }
 
+const COOLDOWN_FILE = path.join(os.tmpdir(), "savenote_model_cooldowns.json");
+
+function loadPersistedCooldowns(): { hydrogen: number; lite: number } {
+  try {
+    if (fs.existsSync(COOLDOWN_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(COOLDOWN_FILE, "utf8")) as {
+        hydrogen?: number;
+        lite?: number;
+      };
+      return {
+        hydrogen: typeof parsed.hydrogen === "number" ? parsed.hydrogen : 0,
+        lite: typeof parsed.lite === "number" ? parsed.lite : 0,
+      };
+    }
+  } catch {
+    // Ignore tmp read errors
+  }
+  return { hydrogen: 0, lite: 0 };
+}
+
+function savePersistedCooldowns(hydrogen: number, lite: number) {
+  try {
+    fs.writeFileSync(COOLDOWN_FILE, JSON.stringify({ hydrogen, lite }));
+  } catch {
+    // Ignore tmp write errors
+  }
+}
+
+const initialCooldowns = loadPersistedCooldowns();
+let hydrogenCooldownUntil = initialCooldowns.hydrogen;
+let liteCooldownUntil = initialCooldowns.lite;
+
+function markModelCooldown(model: "gemini-4-hydrogen" | "gemini-3.1-flash-lite", durationMs: number) {
+  const until = Date.now() + durationMs;
+  if (model === "gemini-4-hydrogen") {
+    hydrogenCooldownUntil = Math.max(hydrogenCooldownUntil, until);
+  } else {
+    liteCooldownUntil = Math.max(liteCooldownUntil, until);
+  }
+  savePersistedCooldowns(hydrogenCooldownUntil, liteCooldownUntil);
+}
+
 async function getAiClient() {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
@@ -103,13 +146,20 @@ function getErrorStatus(err: unknown): number | undefined {
   return undefined;
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+async function withAbortTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number
+): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      promise,
+      fn(controller.signal),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("AI_TIMEOUT")), timeoutMs);
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("AI_TIMEOUT"));
+        }, timeoutMs);
       }),
     ]);
   } finally {
@@ -126,6 +176,7 @@ function isRetryableError(err: unknown): boolean {
   return (
     raw.includes("429") ||
     raw.includes("500") ||
+    raw.includes("502") ||
     raw.includes("503") ||
     raw.includes("504") ||
     raw.includes("RESOURCE_EXHAUSTED") ||
@@ -134,27 +185,12 @@ function isRetryableError(err: unknown): boolean {
     raw.includes("fetch failed") ||
     raw.includes("ECONNRESET") ||
     raw.includes("ETIMEDOUT") ||
+    raw.includes("AbortError") ||
+    raw.includes("aborted") ||
     raw === "AI_TIMEOUT" ||
     raw === "EMPTY_AI_RESPONSE" ||
     raw === "INVALID_JSON_RESPONSE"
   );
-}
-
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      if (attempt === maxRetries || !isRetryableError(err)) {
-        throw err;
-      }
-      const delayMs = 600 * Math.pow(2, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
-  throw lastError;
 }
 
 function extractCleanJsonText(raw: string | undefined, fallback: "{}" | "[]"): string {
@@ -165,6 +201,13 @@ function extractCleanJsonText(raw: string | undefined, fallback: "{}" | "[]"): s
     .replace(/\s*```$/i, "")
     .trim();
   if (!unfenced) return fallback;
+  const openChar = fallback[0];
+  const closeChar = fallback[1];
+  const firstIdx = unfenced.indexOf(openChar);
+  const lastIdx = unfenced.lastIndexOf(closeChar);
+  if (firstIdx !== -1 && lastIdx > firstIdx) {
+    return unfenced.slice(firstIdx, lastIdx + 1);
+  }
   return unfenced;
 }
 
@@ -191,7 +234,7 @@ function extractErrorMessage(err: unknown): { status: number; message: string } 
   if (status === 429 || raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
     return {
       status: 429,
-      message: "요청 한도를 초과했습니다. 잠시 후 다시 시도해 주세요.",
+      message: "무료 등급 API 요청 한도를 초과했습니다. 잠시 후 다시 시도하거나 Settings > Secrets 패널에서 결제 연동 API 키를 확인해 주세요.",
     };
   }
   if (status === 404 || raw.includes("NOT_FOUND")) {
@@ -527,32 +570,39 @@ async function createServer() {
 `
         : "";
 
+      const compactCategoryLines = stats.sortedCategories
+        .map((c) => {
+          const cap = Number((body.categoryBudgets || {})[c.category]) || 0;
+          return `${c.category}:${c.total.toLocaleString()}원(${c.count}건,${c.sharePercent}%${cap > 0 ? `,예산${cap.toLocaleString()}원` : ""})`;
+        })
+        .join(" / ");
+      const compactRepeatLines =
+        stats.repeatedItems.length > 0
+          ? stats.repeatedItems
+              .slice(0, 8)
+              .map((r) => `${r.title}(${r.count}회,${r.total.toLocaleString()}원)`)
+              .join(", ")
+          : "없음";
+
       const prompt = `당신은 한국의 실전 개인 재무·소비습관 분석 전문가입니다.
-아래 사용자의 ${body.month || "이번 달"} 가계부 지출 데이터와 세후 연봉/고정지출(대출·할부)/저축 목표를 면밀히 분석하여:
-1. 사용자의 실제 소비 습관 패턴(요일, 빈도, 반복 소액 지출, 야식/배달, 충동구매 등)을 구체적 날짜와 내역을 인용해 진단하세요.
-2. 어디서 과소비하고 있는지 카테고리 및 구체적 항목을 짚어주고, 적정 상한선 대비 초과 지출액을 산출하세요.
-3. 현실적이고 실천 가능한 절약 방안을 구체적인 예상 월 절감액과 함께 제안하세요.
-4. "이번 달 절약 가능 금액(monthlySaveableAmount)"을 산출하세요. 주의: 이 금액은 불필요/반복/과소비 지출에서 현실적으로 줄일 수 있는 합계여야 하며, 총 지출(${stats.totalSpent.toLocaleString()}원)보다 크거나 비현실적이어서는 안 됩니다. 또한 절약 방안들의 예상 절감액 합계와 논리적으로 일관되어야 합니다.
-5. 세후 연봉 기준 월 수입에서 일반 고정지출과 대출·할부 상환액을 뺀 순수 사용 금액과, 희망 목표 기간(${savingsGoalMonths}개월) 동안 목표 금액(${savingsGoalAmount.toLocaleString()}원)을 모으기 위해 필요한 월 저축액을 반영했을 때 실제로 사용할 수 있는 돈이 충분한지, 현재 지출 기준 예상 소요 기간과 목표 기간 사이의 차이를 줄이기 위해 어떤 조정이 필요한지 진단하세요.
+${body.month || "이번 달"} 지출 내역과 수지·목표를 분석해 JSON 스키마로 응답하세요.
+원칙:
+1. 구체적 날짜·항목을 인용해 핵심 소비 습관(habitAnalysis) 3가지와 과소비 영역(overspendingAreas) 2가지를 짚으세요.
+2. 현실적인 절약 방안(savingStrategies) 3가지와 이번 주 실행 액션(immediateActions) 3가지를 제안하세요.
+3. monthlySaveableAmount는 총 지출(${stats.totalSpent.toLocaleString()}원) 이하의 현실적 월 절감액이어야 합니다.
+4. 모든 문자열 필드는 핵심만 1문장(50자 이내)으로 간결하게 작성하고, 금액은 원(KRW) 정수만 사용하세요.
 
-[집계 통계]
-- 대상 월: ${body.month}
-- 월 목표 예산: ${stats.monthlyBudget.toLocaleString()}원
-- 현재 변동 총 지출: ${stats.totalSpent.toLocaleString()}원 (${stats.transactionCount}건)
-- 예산 대비 잔여/초과: ${stats.budgetDiff >= 0 ? `${stats.budgetDiff.toLocaleString()}원 남음` : `${Math.abs(stats.budgetDiff).toLocaleString()}원 초과`}
-- 1회 평균 지출: ${stats.averageTransaction.toLocaleString()}원
-- 평일 총 지출: ${stats.weekdayTotal.toLocaleString()}원 / 주말(토·일) 총 지출: ${stats.weekendTotal.toLocaleString()}원
-- 카테고리별 예산 설정: ${JSON.stringify(body.categoryBudgets || {})}
-- 카테고리별 집계: ${JSON.stringify(stats.sortedCategories)}
-- 반복 지출 항목(2회 이상): ${JSON.stringify(stats.repeatedItems)}
+[통계 요약]
+- 대상 월: ${body.month} | 예산: ${stats.monthlyBudget.toLocaleString()}원 | 총지출: ${stats.totalSpent.toLocaleString()}원(${stats.transactionCount}건) | 잔여/초과: ${stats.budgetDiff >= 0 ? `${stats.budgetDiff.toLocaleString()}원 남음` : `${Math.abs(stats.budgetDiff).toLocaleString()}원 초과`}
+- 1회 평균: ${stats.averageTransaction.toLocaleString()}원 | 평일: ${stats.weekdayTotal.toLocaleString()}원 / 주말: ${stats.weekendTotal.toLocaleString()}원
+- 카테고리별: ${compactCategoryLines}
+- 반복 지출(2회+): ${compactRepeatLines}
 ${cashflowPromptBlock}
-[날짜별 지출 목록${stats.sortedExpenses.length > 45 ? " (최근/주요 45건)" : ""}]
+[지출 목록${stats.sortedExpenses.length > 25 ? " (최근 25건)" : ""}]
 ${stats.sortedExpenses
-  .slice(-45)
-  .map((e) => `${e.date} | ${e.category} | ${e.title} | ${e.amount.toLocaleString()}원${e.memo ? ` (${e.memo})` : ""}`)
-  .join("\n")}
-
-모든 금액은 원(KRW) 단위 정수(number)로 반환하고, 한국어로 명확하고 핵심 위주로 간결하게(각 항목 1~2문장) 작성하세요.`;
+  .slice(-25)
+  .map((e) => `${e.date.slice(5)}|${e.category}|${e.title}|${e.amount.toLocaleString()}원${e.memo ? `(${e.memo})` : ""}`)
+  .join("\n")}`;
 
       const analysisSchema = {
         type: Type.OBJECT,
@@ -680,24 +730,63 @@ ${stats.sortedExpenses
       const runAnalyzeModel = async (
         model: string,
         thinkingLevel: typeof ThinkingLevel.LOW | typeof ThinkingLevel.MINIMAL,
-        timeoutMs: number
+        idleTimeoutMs: number,
+        useSchema: boolean
       ) => {
-        const response = await withTimeout(
-          ai.models.generateContent({
+        const schemaGuide = useSchema
+          ? ""
+          : `\n반드시 아래 JSON 객체 형식(키 이름 정확히 일치)만 출력하세요:\n{"headlineSummary":"문자열","spendingPersona":"문자열","monthlySaveableAmount":정수,"saveableBasis":"문자열","cashflowAnalysis":{"goalReachabilityStatus":"달성 여유|적정|주의|목표 미달 위험","recommendedMonthlySaving":정수,"savingRecommendationReason":"문자열","cashflowDiagnosis":"문자열","goalAchievementAdvice":"문자열"},"habitAnalysis":[{"title":"문자열","patternDetail":"문자열","impactLevel":"높음|보통|낮음","evidenceDates":"문자열"}],"overspendingAreas":[{"category":"문자열","spentAmount":정수,"recommendedCap":정수,"excessAmount":정수,"reason":"문자열","triggerItems":["문자열"]}],"savingStrategies":[{"title":"문자열","category":"문자열","expectedMonthlySaving":정수,"difficulty":"쉬움|보통|도전","actionStep":"문자열"}],"immediateActions":["문자열","문자열","문자열"]}`;
+
+        const controller = new AbortController();
+        let timedOut = false;
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        let maxTimer: ReturnType<typeof setTimeout> | undefined;
+        const resetIdle = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, idleTimeoutMs);
+        };
+
+        let streamedText = "";
+        try {
+          resetIdle();
+          maxTimer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, 55000);
+
+          const stream = await ai.models.generateContentStream({
             model,
-            contents: prompt,
+            contents: prompt + schemaGuide,
             config: {
+              abortSignal: controller.signal,
               thinkingConfig: { thinkingLevel },
               systemInstruction:
-                "You are a sharp, practical Korean personal finance analyst. Analyze exact ledger items, identify overspending objectively, keep every field concise (1-2 crisp Korean sentences), and ensure all KRW numbers are mathematically consistent.",
+                "You are a concise Korean personal finance analyst. Return compact JSON strictly under 1200 tokens: every string field must be 1 crisp sentence (max 55 Korean characters), with exactly 3 habitAnalysis, 2 overspendingAreas, 3 savingStrategies, and 3 immediateActions.",
               responseMimeType: "application/json",
-              responseSchema: analysisSchema,
+              ...(useSchema ? { responseSchema: analysisSchema } : {}),
             },
-          }),
-          timeoutMs
-        );
+          });
 
-        const rawText = extractCleanJsonText(response.text, "{}");
+          for await (const chunk of stream) {
+            resetIdle();
+            if (chunk.text) {
+              streamedText += chunk.text;
+            }
+          }
+        } catch (err) {
+          if (timedOut) {
+            throw new Error("AI_TIMEOUT");
+          }
+          throw err;
+        } finally {
+          if (idleTimer) clearTimeout(idleTimer);
+          if (maxTimer) clearTimeout(maxTimer);
+        }
+
+        const rawText = extractCleanJsonText(streamedText, "{}");
         if (!rawText) {
           throw new Error("EMPTY_AI_RESPONSE");
         }
@@ -749,18 +838,81 @@ ${stats.sortedExpenses
         };
       };
 
+      const modelBlockedInRequest = new Set<string>();
+      const startWithHydrogen =
+        Date.now() < liteCooldownUntil && Date.now() >= hydrogenCooldownUntil;
+
+      const candidatePlan: Array<{
+        model: "gemini-4-hydrogen" | "gemini-3.1-flash-lite";
+        thinkingLevel: typeof ThinkingLevel.LOW | typeof ThinkingLevel.MINIMAL;
+        timeoutMs: number;
+        delayBeforeMs: number;
+        useSchema: boolean;
+      }> = startWithHydrogen
+        ? [
+            { model: "gemini-4-hydrogen", thinkingLevel: ThinkingLevel.LOW, timeoutMs: 25000, delayBeforeMs: 0, useSchema: true },
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 30000, delayBeforeMs: 500, useSchema: true },
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 35000, delayBeforeMs: 2000, useSchema: false },
+          ]
+        : [
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 30000, delayBeforeMs: 0, useSchema: true },
+            { model: "gemini-4-hydrogen", thinkingLevel: ThinkingLevel.LOW, timeoutMs: 25000, delayBeforeMs: 400, useSchema: true },
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 35000, delayBeforeMs: 1800, useSchema: false },
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 35000, delayBeforeMs: 3200, useSchema: true },
+          ];
+
       let parsed;
-      try {
-        parsed = await runAnalyzeModel("gemini-4-hydrogen", ThinkingLevel.LOW, 10000);
-      } catch (primaryErr) {
-        if (!isRetryableError(primaryErr)) {
-          throw primaryErr;
+      let lastErr: unknown;
+      let executedAttempts = 0;
+      for (let i = 0; i < candidatePlan.length; i++) {
+        const step = candidatePlan[i];
+        if (modelBlockedInRequest.has(step.model)) {
+          continue;
         }
-        console.warn("[/api/analyze] Primary model delayed/failed, falling back to gemini-3.1-flash-lite");
-        parsed = await withRetry(
-          () => runAnalyzeModel("gemini-3.1-flash-lite", ThinkingLevel.LOW, 25000),
-          1
-        );
+        if (step.model === "gemini-4-hydrogen" && Date.now() < hydrogenCooldownUntil) {
+          continue;
+        }
+        if (step.model === "gemini-3.1-flash-lite" && Date.now() < liteCooldownUntil) {
+          continue;
+        }
+        if (executedAttempts > 0 && step.delayBeforeMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, step.delayBeforeMs));
+        }
+        executedAttempts++;
+        try {
+          parsed = await runAnalyzeModel(step.model, step.thinkingLevel, step.timeoutMs, step.useSchema);
+          break;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const errStatus = getErrorStatus(err);
+          const isRateLimit = errStatus === 429 || errMsg.includes("429") || errMsg.includes("RESOURCE_EXHAUSTED");
+          const isDailyQuota = errMsg.includes("PerDay") || errMsg.includes("RequestsPerDay");
+          const isUnavailable = errStatus === 503 || errMsg.includes("UNAVAILABLE");
+
+          if (!lastErr || !(isRateLimit && isDailyQuota && step.model === "gemini-4-hydrogen")) {
+            lastErr = err;
+          }
+
+          if (isRateLimit) {
+            modelBlockedInRequest.add(step.model);
+            markModelCooldown(step.model, isDailyQuota ? 12 * 60 * 60_000 : 60_000);
+          } else if (isUnavailable && step.model === "gemini-4-hydrogen") {
+            markModelCooldown("gemini-4-hydrogen", 60_000);
+          }
+
+          if (
+            errMsg === "MISSING_API_KEY" ||
+            errStatus === 403 ||
+            errMsg.includes("API_KEY_INVALID") ||
+            (!isRetryableError(err) && i > 0)
+          ) {
+            throw err;
+          }
+        }
+      }
+
+      if (!parsed) {
+        throw lastErr ?? new Error("EMPTY_AI_RESPONSE");
       }
 
       res.json({
@@ -774,8 +926,10 @@ ${stats.sortedExpenses
         analysis: parsed,
       });
     } catch (err) {
-      console.error("[/api/analyze error]", err);
       const { status, message } = extractErrorMessage(err);
+      if (status === 500) {
+        console.error("[/api/analyze internal]", err instanceof Error ? err.message : String(err));
+      }
       res.status(status).json({ error: message });
     }
   });
@@ -791,49 +945,58 @@ ${stats.sortedExpenses
       const { ai, ThinkingLevel, Type } = await getAiClient();
       const fallbackDate = defaultDate || new Date().toISOString().slice(0, 10);
 
-      const parsed = await withRetry(async () => {
-        const response = await ai.models.generateContent({
-          model: "gemini-4-hydrogen",
-          contents: `다음 자유 형식의 지출 메모에서 날짜, 항목명, 금액(KRW 정수), 카테고리를 추출해 주세요.
+      const runParseModel = async (
+        model: string,
+        thinkingLevel: typeof ThinkingLevel.LOW | typeof ThinkingLevel.MINIMAL,
+        timeoutMs: number
+      ) => {
+        const response = await withAbortTimeout(
+          (signal) =>
+            ai.models.generateContent({
+              model,
+              contents: `다음 자유 형식의 지출 메모에서 날짜, 항목명, 금액(KRW 정수), 카테고리를 추출해 주세요.
 기본 날짜(날짜가 명시되지 않은 경우): ${fallbackDate}
 사용 가능한 카테고리 목록(반드시 이 중 하나 선택):
 ["식비", "배달·외식", "카페·간식", "쇼핑·의류", "교통·차량", "구독·통신", "문화·여가", "생활·마트", "건강·의료", "기타"]
 
 입력 텍스트:
 ${rawText.slice(0, 3000)}`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  date: { type: Type.STRING, description: "YYYY-MM-DD 형식 날짜" },
-                  title: { type: Type.STRING, description: "지출 내역 또는 상호명" },
-                  amount: { type: Type.INTEGER, description: "원 단위 정수 금액" },
-                  category: {
-                    type: Type.STRING,
-                    enum: [
-                      "식비",
-                      "배달·외식",
-                      "카페·간식",
-                      "쇼핑·의류",
-                      "교통·차량",
-                      "구독·통신",
-                      "문화·여가",
-                      "생활·마트",
-                      "건강·의료",
-                      "기타",
-                    ],
+              config: {
+                abortSignal: signal,
+                thinkingConfig: { thinkingLevel },
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      date: { type: Type.STRING, description: "YYYY-MM-DD 형식 날짜" },
+                      title: { type: Type.STRING, description: "지출 내역 또는 상호명" },
+                      amount: { type: Type.INTEGER, description: "원 단위 정수 금액" },
+                      category: {
+                        type: Type.STRING,
+                        enum: [
+                          "식비",
+                          "배달·외식",
+                          "카페·간식",
+                          "쇼핑·의류",
+                          "교통·차량",
+                          "구독·통신",
+                          "문화·여가",
+                          "생활·마트",
+                          "건강·의료",
+                          "기타",
+                        ],
+                      },
+                      memo: { type: Type.STRING, description: "부가 메모 (없으면 빈 문자열)" },
+                    },
+                    required: ["date", "title", "amount", "category"],
                   },
-                  memo: { type: Type.STRING, description: "부가 메모 (없으면 빈 문자열)" },
                 },
-                required: ["date", "title", "amount", "category"],
               },
-            },
-          },
-        });
+            }),
+          timeoutMs
+        );
 
         const cleaned = extractCleanJsonText(response.text, "[]");
         if (!cleaned) {
@@ -848,12 +1011,72 @@ ${rawText.slice(0, 3000)}`,
         } catch {
           throw new Error("INVALID_JSON_RESPONSE");
         }
-      });
+      };
+
+      const parseStartWithHydrogen =
+        Date.now() < liteCooldownUntil && Date.now() >= hydrogenCooldownUntil;
+      const parsePlan: Array<{
+        model: "gemini-4-hydrogen" | "gemini-3.1-flash-lite";
+        thinkingLevel: typeof ThinkingLevel.LOW | typeof ThinkingLevel.MINIMAL;
+        timeoutMs: number;
+      }> = parseStartWithHydrogen
+        ? [
+            { model: "gemini-4-hydrogen", thinkingLevel: ThinkingLevel.LOW, timeoutMs: 14000 },
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 18000 },
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 20000 },
+          ]
+        : [
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 16000 },
+            { model: "gemini-4-hydrogen", thinkingLevel: ThinkingLevel.LOW, timeoutMs: 15000 },
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 18000 },
+            { model: "gemini-3.1-flash-lite", thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 20000 },
+          ];
+
+      let parsed;
+      let parseLastErr: unknown;
+      const parseBlocked = new Set<string>();
+      let parseExecuted = 0;
+      for (let i = 0; i < parsePlan.length; i++) {
+        const step = parsePlan[i];
+        if (parseBlocked.has(step.model)) continue;
+        if (step.model === "gemini-4-hydrogen" && Date.now() < hydrogenCooldownUntil) continue;
+        if (step.model === "gemini-3.1-flash-lite" && Date.now() < liteCooldownUntil) continue;
+        if (parseExecuted > 0) {
+          await new Promise((resolve) => setTimeout(resolve, parseExecuted === 1 ? 600 : 2000));
+        }
+        parseExecuted++;
+        try {
+          parsed = await runParseModel(step.model, step.thinkingLevel, step.timeoutMs);
+          break;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const errStatus = getErrorStatus(err);
+          if (errMsg === "MISSING_API_KEY" || errStatus === 403 || errMsg.includes("API_KEY_INVALID")) {
+            throw err;
+          }
+          const isDailyQuota = errMsg.includes("PerDay") || errMsg.includes("RequestsPerDay");
+          const isRateLimit = errStatus === 429 || errMsg.includes("429") || errMsg.includes("RESOURCE_EXHAUSTED");
+          if (!parseLastErr || !(isRateLimit && isDailyQuota && step.model === "gemini-4-hydrogen")) {
+            parseLastErr = err;
+          }
+          if (isRateLimit) {
+            parseBlocked.add(step.model);
+            markModelCooldown(step.model, isDailyQuota ? 12 * 60 * 60_000 : 60_000);
+          } else if (step.model === "gemini-4-hydrogen" && (errStatus === 503 || errMsg.includes("UNAVAILABLE"))) {
+            markModelCooldown("gemini-4-hydrogen", 60_000);
+          }
+        }
+      }
+      if (!parsed) {
+        throw parseLastErr ?? new Error("EMPTY_AI_RESPONSE");
+      }
 
       res.json({ items: parsed });
     } catch (err) {
-      console.error("[/api/parse-expenses error]", err);
       const { status, message } = extractErrorMessage(err);
+      if (status === 500) {
+        console.error("[/api/parse-expenses internal]", err instanceof Error ? err.message : String(err));
+      }
       res.status(status).json({ error: message });
     }
   });

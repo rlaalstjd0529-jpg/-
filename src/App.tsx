@@ -205,14 +205,12 @@ export default function App() {
     markMonthDirty("2026-11");
   };
 
-  const handleSaveBudgets = (nextMonthly: number, nextCategories: Record<ExpenseCategory, number>) => {
-    setMonthlyBudget(nextMonthly);
+  const handleSaveCategoryBudgets = (nextCategories: Record<ExpenseCategory, number>) => {
     setCategoryBudgets(nextCategories);
     markMonthDirty(selectedMonth);
   };
 
-  const handleResetBudgetDefaults = () => {
-    setMonthlyBudget(DEFAULT_MONTHLY_BUDGET);
+  const handleResetCategoryDefaults = () => {
     setCategoryBudgets(DEFAULT_CATEGORY_BUDGETS);
     markMonthDirty(selectedMonth);
   };
@@ -231,38 +229,53 @@ export default function App() {
     setAnalysisError(null);
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 120000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 140000);
 
     try {
-      const res = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          month: selectedMonth,
-          monthlyBudget,
-          categoryBudgets,
-          financialPlan,
-          expenses: monthExpenses,
-        }),
-      });
-
-      const rawText = await res.text();
       let data: { error?: string; analysis?: unknown } | null = null;
-      try {
-        data = rawText ? (JSON.parse(rawText) as { error?: string; analysis?: unknown }) : null;
-      } catch {
-        data = null;
-      }
+      let lastResStatus = 0;
 
-      if (!res.ok) {
-        throw new Error(
-          data?.error || `AI 분석 요청 처리 중 오류가 발생했습니다. (HTTP ${res.status})`
-        );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 2500));
+        }
+        const res = await fetch("/api/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            month: selectedMonth,
+            monthlyBudget,
+            categoryBudgets,
+            financialPlan,
+            expenses: monthExpenses,
+          }),
+        });
+
+        lastResStatus = res.status;
+        const rawText = await res.text();
+        try {
+          data = rawText ? (JSON.parse(rawText) as { error?: string; analysis?: unknown }) : null;
+        } catch {
+          data = null;
+        }
+
+        if (res.ok && data?.analysis) {
+          break;
+        }
+
+        const isTransient = res.status === 502 || res.status === 503 || res.status === 504;
+        if (!isTransient || attempt === 1) {
+          throw new Error(
+            data?.error || `AI 분석 요청 처리 중 오류가 발생했습니다. (HTTP ${res.status})`
+          );
+        }
       }
 
       if (!data || !data.analysis) {
-        throw new Error("AI 분석 응답 형식이 올바르지 않습니다. 다시 시도해 주세요.");
+        throw new Error(
+          data?.error || `AI 분석 응답 형식이 올바르지 않습니다. (HTTP ${lastResStatus || 500})`
+        );
       }
 
       setAnalysisByMonth((prev) => ({
@@ -357,18 +370,15 @@ export default function App() {
               onOpenBudgetSettings={() => setActiveTab("budget")}
               onClearMonth={handleClearMonth}
               onRestoreSample={handleRestoreSample}
-              onGoToAnalysis={runAiAnalysis}
             />
           )}
 
           {activeTab === "budget" && (
             <BudgetSettingsView
-              monthlyBudget={monthlyBudget}
-              availableToSpend={cashflowMetrics.availableToSpend}
               categoryBudgets={categoryBudgets}
               expenses={monthExpenses}
-              onSaveBudgets={handleSaveBudgets}
-              onResetDefaults={handleResetBudgetDefaults}
+              onSaveCategoryBudgets={handleSaveCategoryBudgets}
+              onResetDefaults={handleResetCategoryDefaults}
             />
           )}
 
@@ -378,7 +388,6 @@ export default function App() {
               expenses={monthExpenses}
               totalSpent={totalSpent}
               monthlyBudget={monthlyBudget}
-              analysisResult={currentAnalysis}
               onChangePlan={(next) => {
                 setFinancialPlan(next);
                 markMonthDirty(selectedMonth);
@@ -387,7 +396,7 @@ export default function App() {
                 setMonthlyBudget(next);
                 markMonthDirty(selectedMonth);
               }}
-              onGoToAnalysis={runAiAnalysis}
+              onGoToLedger={() => setActiveTab("ledger")}
             />
           )}
 
